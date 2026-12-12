@@ -4,6 +4,13 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Control de Almacén - En Línea</title>
+<link rel="manifest" href="manifest.json">
+<meta name="theme-color" content="#1d4ed8">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Almacén">
+<link rel="apple-touch-icon" href="icon-192.png">
+<script>if('serviceWorker' in navigator){window.addEventListener('load',()=>navigator.serviceWorker.register('sw.js').catch(()=>{}));}</script>
     <script src="https://cdn.tailwindcss.com"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
     <!-- Conexión a Google Firebase -->
@@ -15,7 +22,7 @@
     <!-- BARRA SUPERIOR DE ESTADO DE LA NUBE -->
     <div class="bg-slate-900 text-white text-xs py-1.5 px-4 flex justify-between items-center">
         <span>📦 Sistema de Almacén en Tiempo Real</span>
-        <span id="estado-nube" class="font-bold text-amber-400">⏳ Conectando a la nube...</span>
+        <div class="flex items-center gap-2"><button id="btn-instalar" onclick="instalarApp()" class="hidden bg-blue-600 hover:bg-blue-700 text-white font-bold px-2.5 py-1 rounded-lg">📲 Instalar app</button><span id="estado-nube" class="font-bold text-amber-400">⏳ Conectando a la nube...</span></div>
     </div>
 
     <!-- PANTALLA 1: INICIO DE SESIÓN -->
@@ -91,7 +98,7 @@
                     <div class="flex flex-col gap-3">
                         <input type="text" id="manual-admin-nombre" list="lista-nombres-productos" placeholder="Escribe nombre nuevo o selecciona existente..." class="border p-2.5 rounded-lg w-full">
                         <div class="flex gap-2">
-                            <input type="number" id="manual-admin-cant" placeholder="Cantidad" min="1" class="border p-2.5 rounded-lg flex-1">
+                            <input type="number" id="manual-admin-cant" placeholder="Cantidad" min="0" step="any" class="border p-2.5 rounded-lg flex-1 min-w-0"><select id="manual-admin-unidad" class="border p-2.5 rounded-lg bg-white text-sm"><option value="ud">uds</option><option value="kg">kg</option><option value="g">g</option><option value="lb">lb</option></select>
                             <button onclick="agregarManual('admin')" class="bg-blue-600 hover:bg-blue-700 text-white px-6 py-2.5 rounded-lg font-bold">
                                 Guardar / Sumar
                             </button>
@@ -224,7 +231,7 @@
             <div class="flex flex-col gap-2">
                 <input type="text" id="manual-estibador-nombre" list="lista-nombres-productos" placeholder="Nombre del producto..." class="border p-2.5 rounded-xl text-sm w-full">
                 <div class="flex gap-2">
-                    <input type="number" id="manual-estibador-cant" placeholder="Cant. a ingresar" min="1" class="border p-2.5 rounded-xl text-sm flex-1">
+                    <input type="number" id="manual-estibador-cant" placeholder="Cant. a ingresar" min="0" step="any" class="border p-2.5 rounded-xl text-sm flex-1 min-w-0"><select id="manual-estibador-unidad" class="border p-2.5 rounded-lg bg-white text-sm"><option value="ud">uds</option><option value="kg">kg</option><option value="g">g</option><option value="lb">lb</option></select>
                     <button onclick="agregarManual('estibador')" class="bg-green-600 hover:bg-green-700 text-white font-bold px-4 py-2.5 rounded-xl text-sm shadow">
                         + Sumar Entrada
                     </button>
@@ -276,6 +283,7 @@
 
     <!-- LISTA AUTOCOMPLETADO DE PRODUCTOS -->
     <datalist id="lista-nombres-productos"></datalist>
+<div id="toast" class="hidden"></div>
 
     <!-- MODAL DE CIERRE DE TURNO (CON AGRUPACIÓN DE PRODUCTOS) -->
     <div id="modal-turno" class="hidden fixed inset-0 bg-black bg-opacity-60 flex items-center justify-center p-4 z-50">
@@ -329,6 +337,128 @@
         let agruparHistorialEstibador = true;
         let agruparModalTurno = true;
 
+// ===== UNIDADES, COLA SIN CONEXIÓN Y AVISOS =====
+const FACTOR_G = { g: 1, kg: 1000, lb: 453.592 };
+const CLAVE_COLA = 'almacen_cola_pendiente', CLAVE_CACHE = 'almacen_cache';
+let cola = []; try { cola = JSON.parse(localStorage.getItem(CLAVE_COLA)) || []; } catch (e) {}
+let enLinea = navigator.onLine, enviando = false, _pwa = null;
+const esPeso = u => !!FACTOR_G[u];
+const redondear = n => Math.round(n * 1000) / 1000;
+const etiquetaUnidad = u => (!u || u === 'ud') ? 'uds' : u;
+const fmtCant = (c, u) => `${redondear(Number(c) || 0)} ${etiquetaUnidad(u)}`;
+const esBajo = (c, u) => (esPeso(u) ? c * FACTOR_G[u] / 1000 : c) <= LIMITE_STOCK_BAJO;
+const lista = x => Array.isArray(x) ? x.filter(Boolean) : (x ? Object.values(x) : []);
+function convertir(c, de, a) {
+    if (de === a) return c;
+    if (esPeso(de) && esPeso(a)) return redondear(c * FACTOR_G[de] / FACTOR_G[a]);
+    return null;
+}
+function normalizarUnidad(t) {
+    t = String(t || '').toLowerCase().trim();
+    if (['kg', 'kilo', 'kilos', 'kilogramo', 'kilogramos'].includes(t)) return 'kg';
+    if (['g', 'gr', 'gramo', 'gramos'].includes(t)) return 'g';
+    if (['lb', 'lbs', 'libra', 'libras'].includes(t)) return 'lb';
+    if (['ud', 'uds', 'unidad', 'unidades', 'pieza', 'piezas'].includes(t)) return 'ud';
+    return '';
+}
+function opcionesUnidad(sel, soloPeso) {
+    return [['ud', 'uds'], ['kg', 'kg'], ['g', 'g'], ['lb', 'lb']]
+        .filter(o => !soloPeso || o[0] !== 'ud')
+        .map(o => `<option value="${o[0]}" ${(sel || 'ud') === o[0] ? 'selected' : ''}>${o[1]}</option>`).join('');
+}
+function toast(msg, color) {
+    const t = document.getElementById('toast');
+    t.textContent = msg;
+    t.className = 'fixed bottom-4 left-1/2 -translate-x-1/2 z-[60] max-w-sm w-[92%] text-white text-sm font-bold px-4 py-3 rounded-xl shadow-2xl text-center ' + color;
+    clearTimeout(toast.t);
+    toast.t = setTimeout(() => t.classList.add('hidden'), color.includes('green') ? 3500 : 8000);
+}
+function confirmar(msg, r) {
+    if (r === 'nube') toast('✅ ' + msg + ' — guardado en la nube', 'bg-green-600');
+    else toast('⏳ ' + msg + ' — guardado en este dispositivo. Se enviará solo cuando vuelva el Internet.', 'bg-amber-600');
+}
+function requiereConexion() {
+    if (enLinea) return true;
+    toast('🔴 Esta acción necesita Internet. Conéctate e inténtalo de nuevo.', 'bg-red-600');
+    return false;
+}
+function guardarCola() { try { localStorage.setItem(CLAVE_COLA, JSON.stringify(cola)); } catch (e) {} actualizarEstadoNube(); }
+function guardarCache() { try { localStorage.setItem(CLAVE_CACHE, JSON.stringify({ usuarios, productos, movimientos })); } catch (e) {} }
+function actualizarEstadoNube() {
+    const el = document.getElementById('estado-nube'); if (!el) return;
+    if (!enLinea) { el.innerHTML = '🔴 Sin Internet' + (cola.length ? ` · ⏳ ${cola.length} pendiente(s)` : ''); el.className = 'font-bold text-red-400'; }
+    else if (cola.length) { el.innerHTML = `⏳ Enviando ${cola.length} pendiente(s)...`; el.className = 'font-bold text-amber-400'; }
+    else { el.innerHTML = '🟢 Nube Sincronizada'; el.className = 'font-bold text-green-400'; }
+}
+// Reaplica sobre el estado local los movimientos que aún no llegan al servidor
+function aplicarCola() {
+    const vistos = new Set(movimientos.map(m => m.uid).filter(Boolean));
+    cola.forEach(m => {
+        if (vistos.has(m.uid)) return;
+        let p = productos.find(x => x.id === m.idProducto);
+        if (!p) { p = { id: m.idProducto, nombre: m.producto, cantidad: 0, unidad: m.unidad || 'ud' }; productos.push(p); }
+        p.cantidad = Math.max(0, redondear(p.cantidad + (m.tipo === 'ENTRADA' ? 1 : -1) * m.cantidad));
+        movimientos.push(m);
+    });
+    guardarCola();
+}
+async function enviarCola() {
+    if (enviando || !enLinea || !cola.length) return cola.length ? 'pendiente' : 'nube';
+    enviando = true; let ok = true;
+    try {
+        while (cola.length) {
+            const m = cola[0], limpio = Object.assign({}, m); delete limpio.pend;
+            await Promise.race([
+                db.ref('almacen').transaction(cur => {
+                    cur = cur || {};
+                    const movs = lista(cur.movimientos);
+                    if (movs.some(x => x.uid === m.uid)) return; // ya estaba guardado
+                    const prods = lista(cur.productos);
+                    let p = prods.find(x => x.id === m.idProducto);
+                    if (!p) { p = { id: m.idProducto, nombre: m.producto, cantidad: 0, unidad: m.unidad || 'ud' }; prods.push(p); }
+                    p.cantidad = Math.max(0, redondear(p.cantidad + (m.tipo === 'ENTRADA' ? 1 : -1) * m.cantidad));
+                    movs.push(limpio); cur.productos = prods; cur.movimientos = movs;
+                    return cur;
+                }),
+                new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 10000))
+            ]);
+            cola.shift(); guardarCola();
+        }
+    } catch (e) { ok = false; console.error(e); }
+    enviando = false; return ok ? 'nube' : 'pendiente';
+}
+function guardarMovimiento() { cola.forEach(m => m.pend = true); guardarCola(); return enviarCola(); }
+function refrescarPantalla() {
+    cargarLogin();
+    if (usuarioActivo) {
+        const a = usuarios.find(u => u.id === usuarioActivo.id); if (a) usuarioActivo = a;
+        if (usuarioActivo.rol === 'admin') renderizarAdmin(); else renderizarVistaEstibador();
+    }
+}
+function revertirDesdeCache() {
+    try { const c = JSON.parse(localStorage.getItem(CLAVE_CACHE)); if (c) { usuarios = c.usuarios || []; productos = c.productos || []; movimientos = c.movimientos || []; } } catch (e) {}
+    cola = cola.filter(m => m.pend); aplicarCola(); refrescarPantalla();
+}
+function guardarTurno() {
+    const u = usuarioActivo ? usuarios.find(x => x.id === usuarioActivo.id) : null; if (!u) return;
+    const i = usuarios.indexOf(u), datos = { turnoAbierto: !!u.turnoAbierto, inicioTurnoMs: u.inicioTurnoMs || null };
+    db.ref('almacen/usuarios/' + i).update(datos).catch(e => console.error(e));
+    try { const c = JSON.parse(localStorage.getItem(CLAVE_CACHE)); if (c && c.usuarios && c.usuarios[i]) { Object.assign(c.usuarios[i], datos); localStorage.setItem(CLAVE_CACHE, JSON.stringify(c)); } } catch (e) {}
+}
+db.ref('.info/connected').on('value', snap => {
+    enLinea = snap.val() === true; actualizarEstadoNube();
+    if (enLinea && cola.length) enviarCola().then(r => { if (r === 'nube') toast('✅ Movimientos pendientes enviados a la nube', 'bg-green-600'); });
+});
+window.addEventListener('offline', () => { enLinea = false; actualizarEstadoNube(); });
+window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); _pwa = e; document.getElementById('btn-instalar').classList.remove('hidden'); });
+function instalarApp() { if (_pwa) { _pwa.prompt(); _pwa = null; document.getElementById('btn-instalar').classList.add('hidden'); } }
+// Arranque desde el último estado guardado (permite abrir la app sin Internet)
+try {
+    const c = JSON.parse(localStorage.getItem(CLAVE_CACHE));
+    if (c && c.usuarios && c.usuarios.length) { usuarios = c.usuarios; productos = c.productos || []; movimientos = c.movimientos || []; aplicarCola(); cargarLogin(); }
+} catch (e) {}
+actualizarEstadoNube();
+
         // ESCUCHAR CAMBIOS EN LA NUBE EN TIEMPO REAL
         db.ref('almacen').on('value', (snapshot) => {
             const data = snapshot.val();
@@ -349,8 +479,7 @@
                 guardarDatos();
             }
 
-            document.getElementById('estado-nube').innerHTML = '🟢 Nube Sincronizada';
-            document.getElementById('estado-nube').className = 'font-bold text-green-400';
+            guardarCache(); aplicarCola(); actualizarEstadoNube();
 
             cargarLogin();
 
@@ -382,20 +511,21 @@
         });
 
         function guardarDatos() {
-            document.getElementById('estado-nube').innerHTML = '🔄 Guardando...';
-            db.ref('almacen').set({
-                usuarios: usuarios,
-                productos: productos,
-                movimientos: movimientos
-            }).then(() => {
-                document.getElementById('estado-nube').innerHTML = '🟢 Nube Sincronizada';
-            });
             actualizarAutocompletado();
+            if (!enLinea) {
+                toast('🔴 Sin Internet: este cambio NO se guardó. Inténtalo cuando vuelva la conexión.', 'bg-red-600');
+                revertirDesdeCache(); return Promise.resolve('offline');
+            }
+            document.getElementById('estado-nube').innerHTML = '🔄 Guardando...';
+            const snap = { usuarios, productos, movimientos: movimientos.map(m => { const c = Object.assign({}, m); delete c.pend; return c; }) };
+            return Promise.race([db.ref('almacen').set(snap), new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 10000))])
+                .then(() => { cola = []; guardarCola(); toast('✅ Cambio guardado en la nube', 'bg-green-600'); return 'nube'; })
+                .catch(e => { console.error(e); actualizarEstadoNube(); toast('❌ No se pudo guardar en la nube. Revisa tu conexión e inténtalo de nuevo.', 'bg-red-600'); return 'error'; });
         }
 
         function actualizarAutocompletado() {
             const datalist = document.getElementById('lista-nombres-productos');
-            datalist.innerHTML = productos.map(p => `<option value="${p.nombre}">ID: ${p.id} (Stock: ${p.cantidad})</option>`).join('');
+            datalist.innerHTML = productos.map(p => `<option value="${p.nombre}">ID: ${p.id} (Stock: ${fmtCant(p.cantidad, p.unidad)})</option>`).join('');
         }
 
         // AGRUPACIÓN DE MOVIMIENTOS POR PRODUCTO
@@ -435,7 +565,8 @@
                         usuarios: new Set(),
                         desgloseDestinos: {},
                         historialParcial: [],
-                        stockActual: prodCat ? prodCat.cantidad : null
+                        stockActual: prodCat ? prodCat.cantidad : null,
+                        unidad: m.unidad || (prodCat && prodCat.unidad) || 'ud'
                     });
                 }
 
@@ -563,7 +694,7 @@
                 inicioTurno = new Date(user.inicioTurnoMs || Date.now());
                 user.turnoAbierto = true;
                 user.inicioTurnoMs = inicioTurno.getTime();
-                guardarDatos();
+            guardarTurno();
                 document.getElementById('pantalla-login').classList.add('hidden');
                 document.getElementById('subtitulo-admin').innerText = `Sesión iniciada como: ${user.nombre}`;
                 document.getElementById('pantalla-admin').classList.remove('hidden');
@@ -616,7 +747,7 @@
             usuarioActivo.inicioTurnoMs = ahora.getTime();
             inicioTurno = ahora;
             localStorage.setItem(CLAVE_SESION_LOCAL, String(usuarioActivo.id));
-            guardarDatos();
+            guardarTurno();
             document.getElementById('modal-acceso-turno').classList.add('hidden');
             entrarPantallaEstibador();
         }
@@ -657,22 +788,22 @@
         }
 
         // ALARMAS VISUALES
-        function obtenerEstadoAlarma(cantidad) {
+        function obtenerEstadoAlarma(cantidad, unidad) {
             if (cantidad <= 0) {
                 return {
                     badge: `<span class="bg-red-600 text-white px-2.5 py-1 rounded-full text-xs font-black animate-pulse">🚨 AGOTADO (0)</span>`,
                     filaClase: 'bg-red-50 border-red-200',
                     textoColor: 'text-red-600'
                 };
-            } else if (cantidad <= LIMITE_STOCK_BAJO) {
+            } else if (esBajo(cantidad, unidad)) {
                 return {
-                    badge: `<span class="bg-amber-400 text-slate-900 px-2.5 py-1 rounded-full text-xs font-bold">⚠️ POR AGOTARSE (Quedan ${cantidad})</span>`,
+                    badge: `<span class="bg-amber-400 text-slate-900 px-2.5 py-1 rounded-full text-xs font-bold">⚠️ POR AGOTARSE (Quedan ${fmtCant(cantidad, unidad)})</span>`,
                     filaClase: 'bg-amber-50 border-amber-200',
                     textoColor: 'text-amber-600'
                 };
             }
             return {
-                badge: `<span class="bg-green-100 text-green-800 px-2.5 py-1 rounded-full text-xs font-bold">✅ OK (${cantidad} uds)</span>`,
+                badge: `<span class="bg-green-100 text-green-800 px-2.5 py-1 rounded-full text-xs font-bold">✅ OK (${fmtCant(cantidad, unidad)})</span>`,
                 filaClase: 'hover:bg-slate-50',
                 textoColor: 'text-green-600'
             };
@@ -680,7 +811,7 @@
 
         function actualizarBannersAlerta() {
             const agotados = productos.filter(p => p.cantidad <= 0);
-            const bajos = productos.filter(p => p.cantidad > 0 && p.cantidad <= LIMITE_STOCK_BAJO);
+            const bajos = productos.filter(p => p.cantidad > 0 && esBajo(p.cantidad, p.unidad));
             const bannerAdmin = document.getElementById('banner-alertas-admin');
             const bannerEstibador = document.getElementById('banner-alertas-estibador');
 
@@ -692,7 +823,7 @@
 
             let html = `<div class="font-bold text-sm mb-1">🔔 ALARMA DE INVENTARIO:</div>`;
             if (agotados.length > 0) html += `<div>🚨 <b>Agotados (0 uds):</b> ${agotados.map(p => p.nombre).join(', ')}</div>`;
-            if (bajos.length > 0) html += `<div>⚠️ <b>Próximos a agotarse:</b> ${bajos.map(p => `${p.nombre} (${p.cantidad})`).join(', ')}</div>`;
+            if (bajos.length > 0) html += `<div>⚠️ <b>Próximos a agotarse:</b> ${bajos.map(p => `${p.nombre} (${fmtCant(p.cantidad, p.unidad)})`).join(', ')}</div>`;
 
             bannerAdmin.innerHTML = html;
             bannerAdmin.classList.remove('hidden');
@@ -736,7 +867,7 @@
                 document.getElementById('tabla-inventario-admin').innerHTML = `<tr><td colspan="5" class="p-6 text-center text-slate-400">No hay productos registrados todavía.</td></tr>`;
             } else {
                 document.getElementById('tabla-inventario-admin').innerHTML = prodFiltrados.map(p => {
-                    const alarma = obtenerEstadoAlarma(p.cantidad);
+                    const alarma = obtenerEstadoAlarma(p.cantidad, p.unidad);
                     return `
                     <tr class="border-b ${alarma.filaClase}">
                         <td class="p-3 font-mono text-xs font-bold text-blue-700">${p.id}</td>
@@ -744,7 +875,7 @@
                         <td class="p-3">${alarma.badge}</td>
                         <td class="p-3">
                             <div class="flex items-center gap-2">
-                                <input type="number" id="edit-cant-${p.id}" value="${p.cantidad}" min="0" class="border-2 border-slate-300 p-1.5 rounded-lg w-24 text-center font-bold">
+                                <input type="number" id="edit-cant-${p.id}" value="${p.cantidad}" min="0" step="any" class="border-2 border-slate-300 p-1.5 rounded-lg w-24 text-center font-bold"><select id="edit-unid-${p.id}" class="border-2 border-slate-300 p-1.5 rounded-lg bg-white text-xs font-bold">${opcionesUnidad(p.unidad)}</select>
                                 <button onclick="modificarCantidadAdmin('${p.id}')" class="bg-blue-600 hover:bg-blue-700 text-white px-3 py-1.5 rounded-lg text-xs font-bold shadow">💾 Guardar</button>
                             </div>
                         </td>
@@ -774,7 +905,7 @@
 
                     const destinosHTML = Object.values(g.desgloseDestinos).map(d => {
                         const signo = d.tipo === 'ENTRADA' ? '+' : '-';
-                        return formatearBadgeDestino(d.destino, `(${signo}${d.cantidadTotal} en ${d.operaciones} mov.)`);
+                        return formatearBadgeDestino(d.destino, `(${signo}${fmtCant(d.cantidadTotal, g.unidad)} en ${d.operaciones} mov.)`);
                     }).join(' ');
 
                     return `
@@ -789,8 +920,8 @@
                         <td class="p-2">${destinosHTML}</td>
                         <td class="p-2">
                             <div class="flex flex-wrap items-center gap-1">
-                                ${g.totalEntradas > 0 ? `<span class="bg-green-600 text-white px-2.5 py-1 rounded-lg text-xs font-black">+${g.totalEntradas} uds</span>` : ''}
-                                ${g.totalSalidas > 0 ? `<span class="bg-red-600 text-white px-2.5 py-1 rounded-lg text-xs font-black">-${g.totalSalidas} uds</span>` : ''}
+                                ${g.totalEntradas > 0 ? `<span class="bg-green-600 text-white px-2.5 py-1 rounded-lg text-xs font-black">+${fmtCant(g.totalEntradas, g.unidad)}</span>` : ''}
+                                ${g.totalSalidas > 0 ? `<span class="bg-red-600 text-white px-2.5 py-1 rounded-lg text-xs font-black">-${fmtCant(g.totalSalidas, g.unidad)}</span>` : ''}
                             </div>
                             <div class="text-[11px] text-slate-500 mt-1">Parciales: ${g.historialParcial.join(', ')}</div>
                         </td>
@@ -813,6 +944,7 @@
 
         // GESTIÓN DE USUARIOS
         function crearUsuario() {
+            if (!requiereConexion()) return;
             const nombre = document.getElementById('nuevo-nombre').value.trim();
             const pin = document.getElementById('nuevo-pin').value.trim();
             const rol = document.getElementById('nuevo-rol').value;
@@ -826,6 +958,7 @@
         }
 
         function guardarEdicionUsuario(id) {
+            if (!requiereConexion()) return;
             const u = usuarios.find(user => user.id === id);
             if (!u) return;
             const nuevoNombre = document.getElementById(`edit-user-nombre-${id}`).value.trim();
@@ -841,6 +974,7 @@
         }
 
         function eliminarUsuario(id) {
+            if (!requiereConexion()) return;
             if (usuarios.length <= 1) return alert('No puedes eliminar al único usuario del sistema.');
             if (id === usuarioActivo.id) return alert('No puedes eliminar tu propio usuario mientras estás conectado.');
             if (!confirm('¿Seguro que deseas eliminar este usuario?')) return;
@@ -850,21 +984,27 @@
 
         // MODIFICAR Y ELIMINAR PRODUCTOS (ADMIN)
         function modificarCantidadAdmin(idProd) {
+            if (!requiereConexion()) return;
             const prod = productos.find(p => p.id === idProd);
-            const nuevaCant = parseInt(document.getElementById(`edit-cant-${idProd}`).value);
+            const nuevaUnidad = document.getElementById(`edit-unid-${idProd}`).value;
+            const nuevaCant = redondear(parseFloat(document.getElementById(`edit-cant-${idProd}`).value));
             if (isNaN(nuevaCant) || nuevaCant < 0) return alert('Ingresa una cantidad válida (0 o mayor).');
             
             const cantAnterior = prod.cantidad;
             const diferencia = nuevaCant - cantAnterior;
-            if (diferencia === 0) return alert('La cantidad es la misma.');
+            const cambioUnidad = (prod.unidad || 'ud') !== nuevaUnidad;
+            if (diferencia === 0 && !cambioUnidad) return alert('No hay cambios que guardar.');
+            prod.unidad = nuevaUnidad;
+            if (diferencia === 0) { guardarDatos(); return; }
 
             prod.cantidad = nuevaCant;
-            registrarMovimiento(diferencia > 0 ? 'ENTRADA' : 'SALIDA', prod, Math.abs(diferencia), `Ajuste Admin (${cantAnterior} ➡️ ${nuevaCant})`, 'Ajuste Inventario');
+            registrarMovimiento(diferencia > 0 ? 'ENTRADA' : 'SALIDA', prod, Math.abs(redondear(diferencia)), `Ajuste Admin (${cantAnterior} ➡️ ${nuevaCant})`, 'Ajuste Inventario');
             guardarDatos();
             alert(`✅ Cantidad de "${prod.nombre}" actualizada a ${nuevaCant}.`);
         }
 
         function eliminarProductoRaiz(idProd) {
+            if (!requiereConexion()) return;
             const prod = productos.find(p => p.id === idProd);
             if (!confirm(`⚠️ ¿Estás seguro de eliminar "${prod.nombre}" (${prod.id}) de raíz?`)) return;
             productos = productos.filter(p => p.id !== idProd);
@@ -874,6 +1014,7 @@
 
         // BORRAR TODO EL INVENTARIO (SOLO ADMIN)
         function eliminarTodoInventario() {
+            if (!requiereConexion()) return;
             if (!usuarioActivo || usuarioActivo.rol !== 'admin') {
                 return alert('⛔ Solo el Administrador puede borrar todo el inventario.');
             }
@@ -899,28 +1040,34 @@
             const inputNombre = document.getElementById(`manual-${origen}-nombre`);
             const inputCant = document.getElementById(`manual-${origen}-cant`);
             const nombre = inputNombre.value.trim();
-            const cant = parseInt(inputCant.value);
+            const unidadIn = (document.getElementById(`manual-${origen}-unidad`) || {}).value || 'ud';
+            let cant = parseFloat(inputCant.value);
 
             if (!nombre || isNaN(cant) || cant <= 0) return alert('Escribe el nombre del producto y una cantidad válida mayor a 0.');
 
             let prodExistente = productos.find(p => p.nombre.toLowerCase() === nombre.toLowerCase() || p.id.toLowerCase() === nombre.toLowerCase());
+            const unidadProd = prodExistente ? (prodExistente.unidad || 'ud') : unidadIn;
+            const conv = convertir(cant, unidadIn, unidadProd);
+            if (conv === null) return alert(`❌ "${prodExistente.nombre}" se maneja en ${etiquetaUnidad(unidadProd)}. No puedes ingresarlo en ${etiquetaUnidad(unidadIn)}.`);
+            cant = conv;
+            let mensajeOk = '';
 
             if (prodExistente) {
                 const ant = prodExistente.cantidad;
-                prodExistente.cantidad += cant;
-                registrarMovimiento('ENTRADA', prodExistente, cant, `+${cant} (${ant} ➡️ ${prodExistente.cantidad})`, 'Ingreso Manual');
-                alert(`✅ Se sumaron +${cant} a "${prodExistente.nombre}". Total: ${prodExistente.cantidad}`);
+                prodExistente.cantidad = redondear(prodExistente.cantidad + cant);
+                registrarMovimiento('ENTRADA', prodExistente, cant, `+${fmtCant(cant, unidadProd)} (${ant} ➡️ ${prodExistente.cantidad})`, 'Ingreso Manual');
+                mensajeOk = `Se sumaron +${fmtCant(cant, unidadProd)} a "${prodExistente.nombre}". Total: ${fmtCant(prodExistente.cantidad, unidadProd)}`;
             } else {
-                const nuevoId = generarNuevoId();
-                const nuevoProd = { id: nuevoId, nombre: nombre, cantidad: cant };
+                const nuevoId = enLinea ? generarNuevoId() : generarNuevoId() + '-' + Math.random().toString(36).slice(2, 5).toUpperCase();
+                const nuevoProd = { id: nuevoId, nombre: nombre, cantidad: cant, unidad: unidadIn };
                 productos.push(nuevoProd);
-                registrarMovimiento('ENTRADA', nuevoProd, cant, `+${cant} Nuevo producto`, 'Ingreso Manual');
-                alert(`✅ Producto nuevo creado: "${nombre}" (${nuevoId}) con ${cant} uds.`);
+                registrarMovimiento('ENTRADA', nuevoProd, cant, `+${fmtCant(cant, unidadIn)} Nuevo producto`, 'Ingreso Manual');
+                mensajeOk = `Producto nuevo "${nombre}" (${nuevoId}) con ${fmtCant(cant, unidadIn)}`;
             }
 
             inputNombre.value = '';
             inputCant.value = '';
-            guardarDatos();
+            guardarMovimiento().then(r => confirmar(mensajeOk, r));
         }
 
         function generarNuevoId() {
@@ -935,15 +1082,16 @@
         // EXCEL: PLANTILLA Y CARGA
         function descargarPlantilla() {
             const datosExcel = (productos && productos.length > 0)
-                ? productos.map(p => ({ ID: p.id, Producto: p.nombre, Cantidad: p.cantidad }))
-                : [{ ID: "", Producto: "Ejemplo Producto Nuevo", Cantidad: 10 }];
-            const ws = XLSX.utils.json_to_sheet(datosExcel, { header: ["ID", "Producto", "Cantidad"] });
+                ? productos.map(p => ({ ID: p.id, Producto: p.nombre, Cantidad: p.cantidad, Unidad: p.unidad || 'ud' }))
+                : [{ ID: "", Producto: "Ejemplo Producto Nuevo", Cantidad: 10, Unidad: "ud" }];
+            const ws = XLSX.utils.json_to_sheet(datosExcel, { header: ["ID", "Producto", "Cantidad", "Unidad"] });
             const wb = XLSX.utils.book_new();
             XLSX.utils.book_append_sheet(wb, ws, "Inventario");
             XLSX.writeFile(wb, "Inventario_Almacen.xlsx");
         }
 
         function procesarExcel() {
+            if (!requiereConexion()) return;
             const input = document.getElementById('archivo-excel');
             if (!input.files.length) return alert('Selecciona un archivo Excel o CSV.');
 
@@ -957,13 +1105,14 @@
                     const filasValidas = matriz.filter(f => f && f.some(celda => String(celda).trim() !== ""));
                     if (filasValidas.length === 0) return alert('❌ El archivo está vacío.');
 
-                    let colId = -1, colProd = -1, colCant = -1, filaInicio = 0;
+                    let colId = -1, colProd = -1, colCant = -1, colUni = -1, filaInicio = 0;
                     const primeraFila = filasValidas[0].map(c => String(c).toLowerCase().trim());
                     
                     primeraFila.forEach((texto, idx) => {
                         if (['id', 'codigo', 'código', 'sku', 'clave'].includes(texto)) colId = idx;
                         else if (['producto', 'productos', 'nombre', 'descripcion', 'descripción', 'articulo', 'artículo', 'item'].includes(texto)) colProd = idx;
-                        else if (['cantidad', 'cant', 'cant.', 'existencia', 'existencias', 'stock', 'unidades', 'total'].includes(texto)) colCant = idx;
+                        else if (['unidad', 'um', 'medida', 'u.m.'].includes(texto)) colUni = idx;
+                    else if (['cantidad', 'cant', 'cant.', 'existencia', 'existencias', 'stock', 'unidades', 'total'].includes(texto)) colCant = idx;
                     });
 
                     if (colProd !== -1 || colCant !== -1 || colId !== -1) filaInicio = 1;
@@ -981,7 +1130,8 @@
                         const idFila = (colId !== -1 && fila[colId] !== undefined) ? String(fila[colId]).trim() : '';
                         const nombreFila = (colProd !== -1 && fila[colProd] !== undefined) ? String(fila[colProd]).trim() : '';
                         const cantTexto = (colCant !== -1 && fila[colCant] !== undefined) ? String(fila[colCant]).replace(/[^0-9.-]/g, '') : '';
-                        const cantFila = parseInt(cantTexto);
+                        const cantFila = parseFloat(cantTexto);
+                    const uniFila = normalizarUnidad(colUni !== -1 ? fila[colUni] : '');
 
                         if ((!nombreFila && !idFila) || isNaN(cantFila) || cantFila < 0) continue;
 
@@ -991,12 +1141,12 @@
                         if (prodExistente) {
                             const cantAnt = prodExistente.cantidad;
                             if (nombreFila) prodExistente.nombre = nombreFila;
-                            prodExistente.cantidad = cantFila;
+                            prodExistente.cantidad = cantFila; if (uniFila) prodExistente.unidad = uniFila;
                             actualizados++;
-                            const dif = cantFila - cantAnt;
+                            const dif = redondear(cantFila - cantAnt);
                             if (dif !== 0) registrarMovimiento(dif > 0 ? 'ENTRADA' : 'SALIDA', prodExistente, Math.abs(dif), `Excel (${cantAnt} ➡️ ${cantFila})`, 'Carga de Archivo');
                         } else if (nombreFila) {
-                            const nuevoProd = { id: idFila || generarNuevoId(), nombre: nombreFila, cantidad: cantFila };
+                            const nuevoProd = { id: idFila || generarNuevoId(), nombre: nombreFila, cantidad: cantFila, unidad: uniFila || 'ud' };
                             productos.push(nuevoProd);
                             nuevos++;
                             registrarMovimiento('ENTRADA', nuevoProd, cantFila, `+${cantFila} Nuevo`, 'Carga de Archivo');
@@ -1015,7 +1165,15 @@
             reader.readAsArrayBuffer(input.files[0]);
         }
 
-        function registrarMovimiento(tipo, prod, cantidad, detallePersonalizado = '', destino = '') {
+        function registrarMovimiento(tipo, prod, cantidad, det = '', dest = '') {
+            _regBase(tipo, prod, cantidad, det, dest);
+            const m = movimientos[movimientos.length - 1];
+            m.uid = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+            m.unidad = prod.unidad || 'ud';
+            if (!det) m.detalle = (tipo === 'ENTRADA' ? '+' : '-') + fmtCant(cantidad, prod.unidad);
+            cola.push(m); guardarCola();
+        }
+        function _regBase(tipo, prod, cantidad, detallePersonalizado = '', destino = '') {
             const ahora = new Date();
             movimientos.push({
                 fecha: ahora.toLocaleString(),
@@ -1039,7 +1197,7 @@
             const filtrados = productos.filter(p => p.nombre.toLowerCase().includes(filtro) || p.id.toLowerCase().includes(filtro));
 
             contenedor.innerHTML = filtrados.map(p => {
-                const alarma = obtenerEstadoAlarma(p.cantidad);
+                const alarma = obtenerEstadoAlarma(p.cantidad, p.unidad);
                 const deshabilitado = p.cantidad <= 0 ? 'disabled' : '';
                 return `
                 <div class="border-2 rounded-xl p-4 flex flex-col gap-3 ${alarma.filaClase}">
@@ -1051,7 +1209,7 @@
                         </div>
                         <div class="text-right">
                             <span class="text-xs text-slate-500 block">Vigente:</span>
-                            <span class="text-3xl font-black ${alarma.textoColor}">${p.cantidad}</span>
+                            <span class="text-3xl font-black ${alarma.textoColor}">${redondear(p.cantidad)}</span> <span class="text-base font-bold ${alarma.textoColor}">${etiquetaUnidad(p.unidad)}</span>
                         </div>
                     </div>
                     <div class="pt-3 border-t border-slate-200 flex flex-col gap-2">
@@ -1061,7 +1219,8 @@
                             <option value="Fuera de la Tienda">🚚 Para Fuera de la Tienda</option>
                         </select>
                         <div class="flex gap-2 items-center mt-1">
-                            <input type="number" id="cant-salida-${p.id}" placeholder="Cantidad" min="1" max="${p.cantidad}" ${deshabilitado} class="border-2 border-slate-300 p-3 rounded-xl flex-1 text-lg font-bold text-center bg-white">
+                            <input type="number" id="cant-salida-${p.id}" placeholder="Cantidad" min="0" step="${esPeso(p.unidad) ? 'any' : '1'}" ${deshabilitado} class="border-2 border-slate-300 p-3 rounded-xl flex-1 text-lg font-bold text-center bg-white">
+                            ${esPeso(p.unidad) ? `<select id="unid-salida-${p.id}" ${deshabilitado} class="border-2 border-slate-300 p-3 rounded-xl bg-white font-bold text-sm">${opcionesUnidad(p.unidad, true)}</select>` : ''}
                             <button onclick="darSalida('${p.id}')" ${deshabilitado} class="${p.cantidad <= 0 ? 'bg-slate-300 text-slate-500' : 'bg-red-600 hover:bg-red-700 text-white'} font-bold px-5 py-3 rounded-xl text-base shadow">
                                 Dar Salida
                             </button>
@@ -1093,7 +1252,7 @@
                 contenedor.innerHTML = grupos.map(g => {
                     const destinosHTML = Object.values(g.desgloseDestinos).map(d => {
                         const signo = d.tipo === 'ENTRADA' ? '+' : '-';
-                        return `<div class="text-xs font-bold text-blue-800 mt-0.5">📍 ${d.destino}: ${signo}${d.cantidadTotal} uds <span class="font-normal text-slate-500">(${d.parciales.join(', ')})</span></div>`;
+                        return `<div class="text-xs font-bold text-blue-800 mt-0.5">📍 ${d.destino}: ${signo}${fmtCant(d.cantidadTotal, g.unidad)} <span class="font-normal text-slate-500">(${d.parciales.join(', ')})</span></div>`;
                     }).join('');
 
                     return `
@@ -1107,8 +1266,8 @@
                             <div class="mt-1">${destinosHTML}</div>
                         </div>
                         <div class="flex flex-col items-end gap-1">
-                            ${g.totalEntradas > 0 ? `<span class="font-black text-xs px-2.5 py-1 rounded-lg bg-green-600 text-white">+${g.totalEntradas} uds</span>` : ''}
-                            ${g.totalSalidas > 0 ? `<span class="font-black text-xs px-2.5 py-1 rounded-lg bg-red-600 text-white">-${g.totalSalidas} uds</span>` : ''}
+                            ${g.totalEntradas > 0 ? `<span class="font-black text-xs px-2.5 py-1 rounded-lg bg-green-600 text-white">+${fmtCant(g.totalEntradas, g.unidad)}</span>` : ''}
+                            ${g.totalSalidas > 0 ? `<span class="font-black text-xs px-2.5 py-1 rounded-lg bg-red-600 text-white">-${fmtCant(g.totalSalidas, g.unidad)}</span>` : ''}
                         </div>
                     </div>`;
                 }).join('');
@@ -1138,17 +1297,19 @@
             const prod = productos.find(p => p.id === idProd);
             const input = document.getElementById(`cant-salida-${idProd}`);
             const selectDestino = document.getElementById(`destino-salida-${idProd}`);
-            const cant = parseInt(input.value);
+            const selU = document.getElementById(`unid-salida-${idProd}`);
+            const cantIn = parseFloat(input.value);
+            const cant = redondear(selU ? convertir(cantIn, selU.value, prod.unidad || 'ud') : cantIn);
             const destino = selectDestino.value;
 
             if (!cant || cant <= 0) return alert('Ingresa una cantidad válida mayor a 0.');
-            if (cant > prod.cantidad) return alert(`❌ No puedes sacar ${cant}. Solo hay ${prod.cantidad} en existencia.`);
+            if (cant > prod.cantidad) return alert(`❌ No puedes sacar ${cant}. Solo hay ${fmtCant(prod.cantidad, prod.unidad)} en existencia.`);
 
             const ant = prod.cantidad;
-            prod.cantidad -= cant;
-            registrarMovimiento('SALIDA', prod, cant, `-${cant} (${ant} ➡️ ${prod.cantidad})`, destino);
-            guardarDatos();
-            alert(`✅ Salida registrada:\n-${cant} de "${prod.nombre}"\nDestino: ${destino}`);
+            prod.cantidad = redondear(prod.cantidad - cant);
+            registrarMovimiento('SALIDA', prod, cant, `-${fmtCant(cant, prod.unidad)} (${ant} ➡️ ${prod.cantidad})`, destino);
+            input.value = '';
+            guardarMovimiento().then(r => confirmar(`Salida de ${fmtCant(cant, prod.unidad)} de "${prod.nombre}" (${destino})`, r));
         }
 
         // MODAL DE RESUMEN Y CIERRE DE TURNO (CONSOLIDADO POR PRODUCTO)
@@ -1189,7 +1350,7 @@
                 lista.innerHTML = grupos.map(g => {
                     const desgloseHTML = Object.values(g.desgloseDestinos).map(d => {
                         const signo = d.tipo === 'ENTRADA' ? '+' : '-';
-                        return `<div class="text-xs text-slate-700 mt-1">📍 <b>${d.destino}:</b> <span class="font-bold">${signo}${d.cantidadTotal} uds</span> <span class="text-slate-400">(${d.operaciones} mov: ${d.parciales.join(', ')})</span></div>`;
+                        return `<div class="text-xs text-slate-700 mt-1">📍 <b>${d.destino}:</b> <span class="font-bold">${signo}${fmtCant(d.cantidadTotal, g.unidad)}</span> <span class="text-slate-400">(${d.operaciones} mov: ${d.parciales.join(', ')})</span></div>`;
                     }).join('');
 
                     return `
@@ -1200,13 +1361,13 @@
                                 <span class="text-[11px] text-indigo-700 font-bold">${g.totalOperaciones} movimiento(s) en el turno | Por: ${Array.from(g.usuarios).join(', ')}</span>
                             </div>
                             <div class="flex flex-col items-end gap-1">
-                                ${g.totalEntradas > 0 ? `<span class="bg-green-600 text-white font-black px-2.5 py-0.5 rounded-lg text-xs">Total Entrada: +${g.totalEntradas}</span>` : ''}
-                                ${g.totalSalidas > 0 ? `<span class="bg-red-600 text-white font-black px-2.5 py-0.5 rounded-lg text-xs">Total Salida: -${g.totalSalidas}</span>` : ''}
+                                ${g.totalEntradas > 0 ? `<span class="bg-green-600 text-white font-black px-2.5 py-0.5 rounded-lg text-xs">Total Entrada: +${fmtCant(g.totalEntradas, g.unidad)}</span>` : ''}
+                                ${g.totalSalidas > 0 ? `<span class="bg-red-600 text-white font-black px-2.5 py-0.5 rounded-lg text-xs">Total Salida: -${fmtCant(g.totalSalidas, g.unidad)}</span>` : ''}
                             </div>
                         </div>
                         <div class="pt-1.5">
                             ${desgloseHTML}
-                            ${g.stockActual !== null ? `<div class="text-[11px] text-slate-500 mt-1.5 font-semibold">📦 Stock vigente en almacén: <b>${g.stockActual} uds</b></div>` : ''}
+                            ${g.stockActual !== null ? `<div class="text-[11px] text-slate-500 mt-1.5 font-semibold">📦 Stock vigente en almacén: <b>${fmtCant(g.stockActual, g.unidad)}</b></div>` : ''}
                         </div>
                     </div>`;
                 }).join('');
@@ -1238,7 +1399,7 @@
             }
 
             localStorage.removeItem(CLAVE_SESION_LOCAL);
-            guardarDatos();
+            guardarTurno();
             alert('✅ Turno cerrado correctamente. ¡Buen descanso!');
             salirSinCerrarTurno();
         }
