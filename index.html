@@ -18,6 +18,10 @@
     <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-database-compat.js"></script>
 </head>
 <body class="bg-slate-100 min-h-screen font-sans text-slate-800">
+<div id="barra-pendientes" class="hidden sticky top-0 z-[55] bg-amber-400 text-slate-900 text-sm font-bold px-4 py-2 flex items-center justify-between gap-3" role="status">
+    <span id="texto-pendientes"></span>
+    <button onclick="reintentar()" class="bg-slate-900 text-white rounded-lg px-3 py-2 shrink-0">Subir ahora</button>
+</div>
 
     <!-- BARRA SUPERIOR DE ESTADO DE LA NUBE -->
     <div class="bg-slate-900 text-white text-xs py-1.5 px-4 flex justify-between items-center">
@@ -382,52 +386,98 @@ function requiereConexion() {
     toast('🔴 Esta acción necesita Internet. Conéctate e inténtalo de nuevo.', 'bg-red-600');
     return false;
 }
-function guardarCola() { try { localStorage.setItem(CLAVE_COLA, JSON.stringify(cola)); } catch (e) {} actualizarEstadoNube(); }
+// ===== GUARDADO SEGURO: nada reemplaza el almacén completo =====
+//<nucleo>
+function aplicarOp(est, op) {
+    let usuarios = lista(est.usuarios), productos = lista(est.productos), movimientos = lista(est.movimientos);
+    if (op.op === 'cambios') {
+        const unir = (arr, c) => {
+            arr = arr.filter(x => !c.borrar.includes(x.id));
+            c.nuevos.forEach(n => { const x = arr.find(y => y.id === n.id); if (!x) arr.push(Object.assign({}, n)); });
+            c.editados.forEach(e => { const x = arr.find(y => y.id === e.id); if (x) Object.assign(x, e); });
+            return arr;
+        };
+        usuarios = unir(usuarios, op.usuarios); productos = unir(productos, op.productos);
+    } else if (!movimientos.some(x => x.uid === op.uid)) {
+        const m = Object.assign({}, op); delete m.pend;
+        if (m.idProducto !== 'TODOS') {
+            let p = productos.find(x => x.id === m.idProducto);
+            if (!p) { p = { id: m.idProducto, nombre: m.producto, cantidad: 0, unidad: m.unidad || 'ud' }; productos.push(p); }
+            const total = redondear((Number(p.cantidad) || 0) + (m.tipo === 'ENTRADA' ? 1 : -1) * m.cantidad);
+            if (total < 0) m.detalle += ' ⚠️ REVISAR: no había stock suficiente';
+            p.cantidad = Math.max(0, total);
+        }
+        movimientos.push(m);
+    }
+    return Object.assign({}, est, { usuarios, productos, movimientos });
+}
+function diferencias(antes, ahora, campos) {
+    const c = { nuevos: [], editados: [], borrar: [] };
+    ahora.forEach(x => {
+        const a = antes.find(y => y.id === x.id);
+        if (!a) return c.nuevos.push(Object.assign({}, x));
+        const e = { id: x.id };
+        campos.forEach(k => { if (x[k] !== a[k] && x[k] !== undefined) e[k] = x[k]; });
+        if (Object.keys(e).length > 1) c.editados.push(e);
+    });
+    antes.forEach(a => { if (!ahora.some(x => x.id === a.id)) c.borrar.push(a.id); });
+    return c;
+}
+//</nucleo>
+const nuevoUid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+let base = { usuarios: [], productos: [] };
+function fijarBase() { base = JSON.parse(JSON.stringify({ usuarios, productos })); }
+function guardarCola() {
+    try { localStorage.setItem(CLAVE_COLA, JSON.stringify(cola)); }
+    catch (e) {
+        try { localStorage.removeItem(CLAVE_CACHE); localStorage.setItem(CLAVE_COLA, JSON.stringify(cola)); }
+        catch (e2) { toast('❌ Este equipo no puede guardar pendientes. NO cierres la app hasta ver "Nube Sincronizada".', 'bg-red-600'); }
+    }
+    actualizarEstadoNube();
+}
 function guardarCache() { try { localStorage.setItem(CLAVE_CACHE, JSON.stringify({ usuarios, productos, movimientos })); } catch (e) {} }
 function actualizarEstadoNube() {
     const el = document.getElementById('estado-nube'); if (!el) return;
-    if (!enLinea) { el.innerHTML = '🔴 Sin Internet' + (cola.length ? ` · ⏳ ${cola.length} pendiente(s)` : ''); el.className = 'font-bold text-red-400'; }
-    else if (cola.length) { el.innerHTML = `⏳ Enviando ${cola.length} pendiente(s)...`; el.className = 'font-bold text-amber-400'; }
-    else { el.innerHTML = '🟢 Nube Sincronizada'; el.className = 'font-bold text-green-400'; }
+    const n = cola.length;
+    if (!enLinea) { el.textContent = '🔴 Sin Internet'; el.className = 'font-bold text-red-400'; }
+    else if (n) { el.textContent = '⏳ Enviando...'; el.className = 'font-bold text-amber-400'; }
+    else { el.textContent = '🟢 Nube Sincronizada'; el.className = 'font-bold text-green-400'; }
+    const barra = document.getElementById('barra-pendientes');
+    barra.classList.toggle('hidden', !n);
+    document.getElementById('texto-pendientes').textContent = `⚠️ ${n} cambio(s) sin subir. No borres los datos del navegador.`;
 }
-// Reaplica sobre el estado local los movimientos que aún no llegan al servidor
 function aplicarCola() {
-    const vistos = new Set(movimientos.map(m => m.uid).filter(Boolean));
-    cola.forEach(m => {
-        if (vistos.has(m.uid)) return;
-        let p = productos.find(x => x.id === m.idProducto);
-        if (!p) { p = { id: m.idProducto, nombre: m.producto, cantidad: 0, unidad: m.unidad || 'ud' }; productos.push(p); }
-        p.cantidad = Math.max(0, redondear(p.cantidad + (m.tipo === 'ENTRADA' ? 1 : -1) * m.cantidad));
-        movimientos.push(m);
-    });
-    guardarCola();
+    cola.forEach(op => ({ usuarios, productos, movimientos } = aplicarOp({ usuarios, productos, movimientos }, op)));
 }
 async function enviarCola() {
     if (enviando || !enLinea || !cola.length) return cola.length ? 'pendiente' : 'nube';
     enviando = true; let ok = true;
     try {
         while (cola.length) {
-            const m = cola[0], limpio = Object.assign({}, m); delete limpio.pend;
-            await Promise.race([
-                db.ref('almacen').transaction(cur => {
-                    cur = cur || {};
-                    const movs = lista(cur.movimientos);
-                    if (movs.some(x => x.uid === m.uid)) return; // ya estaba guardado
-                    const prods = lista(cur.productos);
-                    let p = prods.find(x => x.id === m.idProducto);
-                    if (!p) { p = { id: m.idProducto, nombre: m.producto, cantidad: 0, unidad: m.unidad || 'ud' }; prods.push(p); }
-                    p.cantidad = Math.max(0, redondear(p.cantidad + (m.tipo === 'ENTRADA' ? 1 : -1) * m.cantidad));
-                    movs.push(limpio); cur.productos = prods; cur.movimientos = movs;
-                    return cur;
-                }),
-                new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 10000))
+            const op = cola[0];
+            let limite;
+            const r = await Promise.race([
+                db.ref('almacen').transaction(cur => aplicarOp(cur || {}, op), undefined, false),
+                new Promise((_, rej) => limite = setTimeout(() => rej(new Error('timeout')), 15000))
             ]);
-            cola.shift(); guardarCola();
+            clearTimeout(limite);
+            if (!r.committed) throw new Error('no confirmado');
+            cola = cola.filter(x => x.uid !== op.uid); guardarCola();
         }
     } catch (e) { ok = false; console.error(e); }
-    enviando = false; return ok ? 'nube' : 'pendiente';
+    enviando = false; actualizarEstadoNube();
+    return ok ? 'nube' : 'pendiente';
 }
-function guardarMovimiento() { cola.forEach(m => m.pend = true); guardarCola(); return enviarCola(); }
+function guardarMovimiento() { fijarBase(); return enviarCola(); }
+function reintentar() {
+    if (!cola.length) return;
+    if (!enLinea) return toast('🔴 Sin Internet. Se enviará solo cuando vuelva.', 'bg-amber-600');
+    enviarCola().then(r => { if (r === 'nube') toast('✅ Todos los cambios pendientes ya están en la nube', 'bg-green-600'); });
+}
+setInterval(() => { if (enLinea) reintentar(); }, 20000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden && enLinea) reintentar(); });
+window.addEventListener('beforeunload', e => { if (cola.length) { e.preventDefault(); e.returnValue = ''; } });
+window.addEventListener('storage', e => { if (e.key === CLAVE_COLA) { try { cola = JSON.parse(e.newValue) || []; } catch (x) {} actualizarEstadoNube(); } });
 function refrescarPantalla() {
     cargarLogin();
     if (usuarioActivo) {
@@ -435,19 +485,10 @@ function refrescarPantalla() {
         if (usuarioActivo.rol === 'admin') renderizarAdmin(); else renderizarVistaEstibador();
     }
 }
-function revertirDesdeCache() {
-    try { const c = JSON.parse(localStorage.getItem(CLAVE_CACHE)); if (c) { usuarios = c.usuarios || []; productos = c.productos || []; movimientos = c.movimientos || []; } } catch (e) {}
-    cola = cola.filter(m => m.pend); aplicarCola(); refrescarPantalla();
-}
-function guardarTurno() {
-    const u = usuarioActivo ? usuarios.find(x => x.id === usuarioActivo.id) : null; if (!u) return;
-    const i = usuarios.indexOf(u), datos = { turnoAbierto: !!u.turnoAbierto, inicioTurnoMs: u.inicioTurnoMs || null };
-    db.ref('almacen/usuarios/' + i).update(datos).catch(e => console.error(e));
-    try { const c = JSON.parse(localStorage.getItem(CLAVE_CACHE)); if (c && c.usuarios && c.usuarios[i]) { Object.assign(c.usuarios[i], datos); localStorage.setItem(CLAVE_CACHE, JSON.stringify(c)); } } catch (e) {}
-}
+function guardarTurno() { guardarDatos(true); }
 db.ref('.info/connected').on('value', snap => {
     enLinea = snap.val() === true; actualizarEstadoNube();
-    if (enLinea && cola.length) enviarCola().then(r => { if (r === 'nube') toast('✅ Movimientos pendientes enviados a la nube', 'bg-green-600'); });
+    if (enLinea) reintentar();
 });
 window.addEventListener('offline', () => { enLinea = false; actualizarEstadoNube(); });
 window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); _pwa = e; document.getElementById('btn-instalar').classList.remove('hidden'); });
@@ -455,7 +496,7 @@ function instalarApp() { if (_pwa) { _pwa.prompt(); _pwa = null; document.getEle
 // Arranque desde el último estado guardado (permite abrir la app sin Internet)
 try {
     const c = JSON.parse(localStorage.getItem(CLAVE_CACHE));
-    if (c && c.usuarios && c.usuarios.length) { usuarios = c.usuarios; productos = c.productos || []; movimientos = c.movimientos || []; aplicarCola(); cargarLogin(); }
+    if (c && c.usuarios && c.usuarios.length) { usuarios = c.usuarios; productos = c.productos || []; movimientos = c.movimientos || []; aplicarCola(); fijarBase(); cargarLogin(); }
 } catch (e) {}
 actualizarEstadoNube();
 
@@ -476,10 +517,11 @@ actualizarEstadoNube();
                     { id: 'PROD-1002', nombre: 'Caja de Clavos 2 pulgadas', cantidad: 4 }
                 ];
                 movimientos = [];
-                guardarDatos();
+                base = { usuarios: [], productos: [] };
+                guardarDatos(true);
             }
 
-            guardarCache(); aplicarCola(); actualizarEstadoNube();
+            guardarCache(); aplicarCola(); fijarBase(); actualizarEstadoNube();
 
             cargarLogin();
 
@@ -510,17 +552,14 @@ actualizarEstadoNube();
             document.getElementById('estado-nube').className = 'font-bold text-red-400';
         });
 
-        function guardarDatos() {
+        function guardarDatos(silencioso) {
             actualizarAutocompletado();
-            if (!enLinea) {
-                toast('🔴 Sin Internet: este cambio NO se guardó. Inténtalo cuando vuelva la conexión.', 'bg-red-600');
-                revertirDesdeCache(); return Promise.resolve('offline');
-            }
-            document.getElementById('estado-nube').innerHTML = '🔄 Guardando...';
-            const snap = { usuarios, productos, movimientos: movimientos.map(m => { const c = Object.assign({}, m); delete c.pend; return c; }) };
-            return Promise.race([db.ref('almacen').set(snap), new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 10000))])
-                .then(() => { cola = []; guardarCola(); toast('✅ Cambio guardado en la nube', 'bg-green-600'); return 'nube'; })
-                .catch(e => { console.error(e); actualizarEstadoNube(); toast('❌ No se pudo guardar en la nube. Revisa tu conexión e inténtalo de nuevo.', 'bg-red-600'); return 'error'; });
+            const op = { uid: nuevoUid(), op: 'cambios',
+                usuarios: diferencias(base.usuarios, usuarios, ['nombre', 'pin', 'rol', 'turnoAbierto', 'inicioTurnoMs']),
+                productos: diferencias(base.productos, productos, ['nombre', 'unidad']) };
+            if ([op.usuarios, op.productos].some(c => c.nuevos.length || c.editados.length || c.borrar.length)) cola.push(op);
+            fijarBase(); guardarCola(); guardarCache();
+            return enviarCola().then(r => { if (silencioso !== true) confirmar('Cambio registrado', r); return r; });
         }
 
         function actualizarAutocompletado() {
@@ -954,7 +993,7 @@ actualizarEstadoNube();
             guardarDatos();
             document.getElementById('nuevo-nombre').value = '';
             document.getElementById('nuevo-pin').value = '';
-            alert('✅ Usuario creado en la nube');
+            
         }
 
         function guardarEdicionUsuario(id) {
@@ -970,7 +1009,7 @@ actualizarEstadoNube();
             u.pin = nuevoPin;
             u.rol = nuevoRol;
             guardarDatos();
-            alert('✅ Usuario actualizado.');
+            
         }
 
         function eliminarUsuario(id) {
@@ -1000,7 +1039,7 @@ actualizarEstadoNube();
             prod.cantidad = nuevaCant;
             registrarMovimiento(diferencia > 0 ? 'ENTRADA' : 'SALIDA', prod, Math.abs(redondear(diferencia)), `Ajuste Admin (${cantAnterior} ➡️ ${nuevaCant})`, 'Ajuste Inventario');
             guardarDatos();
-            alert(`✅ Cantidad de "${prod.nombre}" actualizada a ${nuevaCant}.`);
+            
         }
 
         function eliminarProductoRaiz(idProd) {
@@ -1032,7 +1071,7 @@ actualizarEstadoNube();
             registrarMovimiento('SALIDA', { id: 'TODOS', nombre: 'VACIADO TOTAL DEL INVENTARIO' }, totalUnidades, `Vaciado por Admin (${totalProductos} prods / ${totalUnidades} uds ➡️ 0)`, 'Vaciado Admin');
             guardarDatos();
             renderizarAdmin();
-            alert('✅ Todo el inventario ha sido eliminado correctamente.');
+            
         }
 
         // AGREGAR PRODUCTO MANUALMENTE
@@ -1168,7 +1207,7 @@ actualizarEstadoNube();
         function registrarMovimiento(tipo, prod, cantidad, det = '', dest = '') {
             _regBase(tipo, prod, cantidad, det, dest);
             const m = movimientos[movimientos.length - 1];
-            m.uid = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+            m.uid = nuevoUid();
             m.unidad = prod.unidad || 'ud';
             if (!det) m.detalle = (tipo === 'ENTRADA' ? '+' : '-') + fmtCant(cantidad, prod.unidad);
             cola.push(m); guardarCola();
@@ -1388,7 +1427,7 @@ actualizarEstadoNube();
         }
 
         function confirmarCierreTurno() {
-            if (!confirm('🛑 ¿Confirmas que deseas CERRAR EL TURNO definitivamente?')) return;
+            if (!confirm((cola.length ? `⚠️ Hay ${cola.length} cambio(s) SIN SUBIR a la nube en este equipo.\n\n` : '') + '🛑 ¿Confirmas que deseas CERRAR EL TURNO definitivamente?')) return;
 
             if (usuarioActivo) {
                 const u = usuarios.find(user => user.id === usuarioActivo.id);
